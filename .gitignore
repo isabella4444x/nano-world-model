@@ -73,5 +73,9 @@ src/configs/local/paths.yaml
 outputs/
 multirun/
 *.log
-pretrained_models/
 wandb/
+
+/pretrained_models
+/data
+/ckpt
+/third_party
