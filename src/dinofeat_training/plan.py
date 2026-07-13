@@ -144,6 +144,9 @@ class PlanWorkspace:
         self.goal_H = cfg_dict["goal_H"]
         self.action_dim = self.dset.action_dim * self.frameskip
         self.debug_dset_init = cfg_dict["debug_dset_init"]
+        self.goal_traj_idx = cfg_dict.get("goal_traj_idx", None)
+        self.goal_offset = cfg_dict.get("goal_offset", None)
+        self.sampled_target_info = []
 
         objective_fn = hydra.utils.call(
             cfg_dict["objective"],
@@ -273,35 +276,62 @@ class PlanWorkspace:
         actions = []
         observations = []
         env_info = []
+        self.sampled_target_info = []
 
-        # Check if any trajectory is long enough
-        valid_traj = [
-            self.dset[i][0]["visual"].shape[0]
-            for i in range(len(self.dset))
-            if self.dset[i][0]["visual"].shape[0] >= traj_len
+        valid_indices = [
+            i for i in range(len(self.dset))
+            if self.dset.get_seq_length(i) >= traj_len
         ]
-        if len(valid_traj) == 0:
+        if len(valid_indices) == 0:
             raise ValueError("No trajectory in the dataset is long enough.")
 
-        # sample init_states from dset
         for i in range(self.n_evals):
-            max_offset = -1
-            while max_offset < 0:  # filter out traj that are not long enough
-                traj_id = random.randint(0, len(self.dset) - 1)
-                obs, act, state, e_info = self.dset[traj_id]
-                max_offset = obs["visual"].shape[0] - traj_len
+            if self.goal_traj_idx is None:
+                traj_id = random.choice(valid_indices)
+            else:
+                traj_id = int(self.goal_traj_idx)
+                if traj_id < 0 or traj_id >= len(self.dset):
+                    raise IndexError(
+                        f"goal_traj_idx={traj_id} out of range for dataset of length {len(self.dset)}"
+                    )
+                if self.dset.get_seq_length(traj_id) < traj_len:
+                    raise ValueError(
+                        f"Trajectory {traj_id} is too short: length={self.dset.get_seq_length(traj_id)}, required={traj_len}"
+                    )
+
+            obs, act, state, e_info = self.dset[traj_id]
+            max_offset = obs["visual"].shape[0] - traj_len
+            if self.goal_offset is None:
+                offset = random.randint(0, max_offset)
+            else:
+                offset = int(self.goal_offset)
+                if offset < 0 or offset > max_offset:
+                    raise ValueError(
+                        f"goal_offset={offset} invalid for traj_id={traj_id}; valid range is [0, {max_offset}]"
+                    )
+
             state = state.numpy()
-            offset = random.randint(0, max_offset)
-            obs = {
-                key: arr[offset : offset + traj_len]
-                for key, arr in obs.items()
-            }
+            obs = {key: arr[offset : offset + traj_len] for key, arr in obs.items()}
             state = state[offset : offset + traj_len]
             act = act[offset : offset + self.frameskip * self.goal_H]
             actions.append(act)
             states.append(state)
             observations.append(obs)
             env_info.append(e_info)
+            self.sampled_target_info.append(
+                {
+                    "eval_idx": i,
+                    "traj_id": traj_id,
+                    "offset": offset,
+                    "traj_len": int(self.dset.get_seq_length(traj_id)),
+                    "required_len": int(traj_len),
+                    "env_info": e_info,
+                }
+            )
+            print(
+                f"Sampled target eval_idx={i} split={self.cfg_dict.get('goal_split', 'val')} "
+                f"traj_id={traj_id} offset={offset} traj_len={self.dset.get_seq_length(traj_id)}"
+            )
         return observations, states, actions, env_info
 
     def prepare_targets_from_file(self, file_path):
@@ -324,6 +354,9 @@ class PlanWorkspace:
                     "state_g": self.state_g,
                     "gt_actions": self.gt_actions,
                     "goal_H": self.goal_H,
+                    "goal_split": self.cfg_dict.get("goal_split", "val"),
+                    "goal_n_rollout": self.cfg_dict.get("goal_n_rollout", None),
+                    "sampled_target_info": self.sampled_target_info,
                 },
                 f,
             )
@@ -504,13 +537,31 @@ def planning_main(cfg_dict):
         model_cfg = OmegaConf.load(f)
 
     seed(cfg_dict["seed"])
+    if cfg_dict.get("goal_n_rollout", None) is not None:
+        OmegaConf.set_struct(model_cfg, False)
+        model_cfg.env.dataset.n_rollout = cfg_dict["goal_n_rollout"]
+        OmegaConf.set_struct(model_cfg, True)
     _, dset = hydra.utils.call(
         model_cfg.env.dataset,
         num_hist=model_cfg.num_hist,
         num_pred=model_cfg.num_pred,
         frameskip=model_cfg.frameskip,
     )
-    dset = dset["valid"]
+    # The PushT loader reads the physical /val directory but historically
+    # exposes it as the dictionary key "valid". Keep that internal key for
+    # compatibility while accepting the directory-style user-facing value.
+    goal_split = cfg_dict.get("goal_split", "val")
+    dataset_key = "valid" if goal_split == "val" else goal_split
+    if dataset_key not in dset:
+        raise ValueError(
+            f"goal_split={goal_split!r} maps to dataset key={dataset_key!r}, "
+            f"but available datasets are {list(dset.keys())}"
+        )
+    dset = dset[dataset_key]
+    print(
+        f"Using planning dataset split={goal_split} "
+        f"(loader key={dataset_key}), len={len(dset)}"
+    )
 
     num_action_repeat = model_cfg.num_action_repeat
     model_ckpt = model_path / "checkpoints" / _checkpoint_filename(cfg_dict["model_epoch"])

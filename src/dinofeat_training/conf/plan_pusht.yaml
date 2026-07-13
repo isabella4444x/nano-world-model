@@ -34,6 +34,12 @@ n_plot_samples: 5
 
 debug_dset_init: False
 
+# Dataset split and optional deterministic target selection for goal_source=dset.
+goal_split: val
+goal_n_rollout: null
+goal_traj_idx: null
+goal_offset: null
+
 objective:
   _target_: planning.objectives.create_objective_fn
   alpha: 1
