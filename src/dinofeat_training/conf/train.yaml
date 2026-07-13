@@ -32,9 +32,10 @@ hydra:
 training:
   seed: 0
   epochs: 100
-  batch_size: 1 # 3090-safe default; increase on larger GPUs
+  batch_size: 8 # predictor-only 3090 default; lower if enabling decoder
   save_every_x_epoch: 1
-  save_every_x_batch: 10000 # mid-epoch checkpoint interval; set 0 to disable
+  save_every_x_batch: 1000 # mid-epoch checkpoint interval; set 0 to disable
+  log_every_x_batch: 100 # batch-level W&B curve interval; set 0 to disable
   reconstruct_every_x_batch: 0
   num_reconstruct_samples: 1
   encoder_lr: 1e-6

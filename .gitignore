@@ -76,6 +76,7 @@ multirun/
 wandb/
 
 /pretrained_models
+/pretrained_ckpts
 /data
 /ckpt
 /third_party

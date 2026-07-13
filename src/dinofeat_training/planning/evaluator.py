@@ -127,16 +127,24 @@ class PlanEvaluator:  # evaluator for planning
             i_z_obs=i_final_z_obs,
         )
 
-        # plot trajs
+        # Always save real environment rollout artifacts for planning eval. If the
+        # world model has a decoder, also save the env-vs-imagination comparison.
+        if save_video:
+            self._plot_env_rollout(
+                e_visuals=e_visuals,
+                successes=successes,
+                filename=f"{filename}_env",
+            )
+
         if self.wm.decoder is not None:
             i_visuals = self.wm.decode_obs(i_z_obses)[0]["visual"]
             i_visuals = self._mask_traj(
                 i_visuals, action_len + 1
             )  # we have action_len + 1 states
-            e_visuals = self.preprocessor.transform_obs_visual(e_visuals)
-            e_visuals = self._mask_traj(e_visuals, action_len * self.frameskip + 1)
+            e_visuals_transformed = self.preprocessor.transform_obs_visual(e_visuals)
+            e_visuals_transformed = self._mask_traj(e_visuals_transformed, action_len * self.frameskip + 1)
             self._plot_rollout_compare(
-                e_visuals=e_visuals,
+                e_visuals=e_visuals_transformed,
                 i_visuals=i_visuals,
                 successes=successes,
                 save_video=save_video,
@@ -184,6 +192,46 @@ class PlanEvaluator:  # evaluator for planning
         })
 
         return logs, successes
+
+    def _visuals_to_uint8(self, visuals):
+        arr = np.asarray(visuals)
+        if arr.dtype != np.uint8:
+            if arr.max() <= 1.0:
+                arr = arr * 255.0
+            elif arr.min() < 0:
+                arr = ((np.clip(arr, -1, 1) + 1) / 2) * 255.0
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return arr
+
+    def _plot_env_rollout(self, e_visuals, successes, filename="output_env"):
+        """Save env rollout videos and a PNG strip even when no image decoder exists."""
+        visuals = self._visuals_to_uint8(e_visuals[: self.n_plot_samples])
+        goal = self._visuals_to_uint8(self.obs_g["visual"][: self.n_plot_samples, 0])
+        os.makedirs(os.path.dirname(filename) or ".", exist_ok=True)
+
+        for idx in range(visuals.shape[0]):
+            success_tag = "success" if successes[idx] else "failure"
+            video_writer = imageio.get_writer(
+                f"{filename}_{idx}_{success_tag}.mp4", fps=12
+            )
+            for frame in visuals[idx]:
+                goal_frame = goal[idx]
+                if goal_frame.shape[:2] != frame.shape[:2]:
+                    goal_frame = np.resize(goal_frame, frame.shape)
+                video_writer.append_data(np.concatenate([frame, goal_frame], axis=1))
+            video_writer.close()
+
+        plot_visuals = visuals[:, :: self.frameskip]
+        goal_col = goal[:, None]
+        rollout = np.concatenate([plot_visuals, goal_col], axis=1)
+        imgs_for_plotting = torch.from_numpy(
+            rearrange(rollout, "b t h w c -> (b t) c h w")
+        ).float() / 255.0
+        utils.save_image(
+            imgs_for_plotting,
+            f"{filename}.png",
+            nrow=rollout.shape[1],
+        )
 
     def _plot_rollout_compare(
         self, e_visuals, i_visuals, successes, save_video=False, filename=""

@@ -545,6 +545,26 @@ class Trainer:
             loss_components = {f"train_{k}": [v] for k, v in loss_components.items()}
             self.logs_update(loss_components)
 
+            log_every_x_batch = getattr(self.cfg.training, "log_every_x_batch", 0)
+            if (
+                log_every_x_batch
+                and (i + 1) % log_every_x_batch == 0
+                and self.accelerator.is_main_process
+            ):
+                batch_logs = {
+                    key: value[0]
+                    for key, value in loss_components.items()
+                    if isinstance(value, list) and value
+                }
+                batch_logs.update(
+                    {
+                        "epoch": self.epoch,
+                        "train/batch": i + 1,
+                        "train/global_batch": (self.epoch - 1) * len(self.dataloaders["train"]) + i + 1,
+                    }
+                )
+                self.wandb_run.log(batch_logs)
+
             save_every_x_batch = getattr(self.cfg.training, "save_every_x_batch", 0)
             if save_every_x_batch and (i + 1) % save_every_x_batch == 0:
                 self.save_ckpt()

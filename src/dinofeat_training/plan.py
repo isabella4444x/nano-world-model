@@ -435,6 +435,53 @@ class DummyWandbRun:
         pass
 
 
+def _checkpoint_filename(model_epoch):
+    return "model_latest.pth" if str(model_epoch) == "latest" else f"model_{model_epoch}.pth"
+
+
+def _has_checkpoint(run_dir: Path, model_epoch) -> bool:
+    return (run_dir / "hydra.yaml").is_file() and (
+        run_dir / "checkpoints" / _checkpoint_filename(model_epoch)
+    ).is_file()
+
+
+def _resolve_model_path(ckpt_base_path, model_name, model_epoch):
+    """Resolve direct model paths and aliases such as model_name=pusht."""
+    base = Path(ckpt_base_path).expanduser()
+    outputs = base / "outputs"
+    raw = Path(str(model_name)).expanduser()
+
+    candidates = []
+    if raw.is_absolute():
+        candidates.append(raw)
+    candidates.extend([outputs / str(model_name), base / str(model_name)])
+    for candidate in candidates:
+        if _has_checkpoint(candidate, model_epoch):
+            return candidate
+
+    matches = []
+    if outputs.exists():
+        for hydra_file in outputs.glob("*/*/hydra.yaml"):
+            run_dir = hydra_file.parent
+            if not _has_checkpoint(run_dir, model_epoch):
+                continue
+            try:
+                train_cfg = OmegaConf.load(hydra_file)
+                env_name = train_cfg.env.name
+            except Exception:
+                continue
+            if str(model_name) in {env_name, "latest"}:
+                matches.append(run_dir)
+    if matches:
+        return max(matches, key=lambda path: path.stat().st_mtime)
+
+    raise FileNotFoundError(
+        f"Could not resolve model_name={model_name!r} with model_epoch={model_epoch!r} "
+        f"under {outputs}. Pass a relative run path like 2026-07-10/21-56-49 "
+        "or use model_name=pusht after a PushT checkpoint exists."
+    )
+
+
 def planning_main(cfg_dict):
     output_dir = cfg_dict["saved_folder"]
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -447,8 +494,13 @@ def planning_main(cfg_dict):
         wandb_run = None
 
     ckpt_base_path = cfg_dict["ckpt_base_path"]
-    model_path = f"{ckpt_base_path}/outputs/{cfg_dict['model_name']}/"
-    with open(os.path.join(model_path, "hydra.yaml"), "r") as f:
+    model_path = _resolve_model_path(
+        ckpt_base_path=ckpt_base_path,
+        model_name=cfg_dict["model_name"],
+        model_epoch=cfg_dict["model_epoch"],
+    )
+    print(f"Resolved model path: {model_path}")
+    with open(model_path / "hydra.yaml", "r") as f:
         model_cfg = OmegaConf.load(f)
 
     seed(cfg_dict["seed"])
@@ -461,10 +513,9 @@ def planning_main(cfg_dict):
     dset = dset["valid"]
 
     num_action_repeat = model_cfg.num_action_repeat
-    model_ckpt = (
-        Path(model_path) / "checkpoints" / f"model_{cfg_dict['model_epoch']}.pth"
-    )
+    model_ckpt = model_path / "checkpoints" / _checkpoint_filename(cfg_dict["model_epoch"])
     model = load_model(model_ckpt, model_cfg, num_action_repeat, device=device)
+    model.eval()
 
     # use dummy vector env for wall and deformable envs
     if model_cfg.env.name == "wall" or model_cfg.env.name == "deformable_env":

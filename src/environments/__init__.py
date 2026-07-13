@@ -12,7 +12,7 @@ if Path("~/.mujoco/mujoco210").expanduser().exists():
 
 register(
     id="pusht",
-    entry_point="env.pusht.pusht_wrapper:PushTWrapper",
+    entry_point="environments.pusht.pusht_wrapper:PushTWrapper",
     max_episode_steps=300,
     reward_threshold=1.0,
 )
@@ -32,14 +32,14 @@ if U_MAZE is not None:
     )
 register(
     id="wall",
-    entry_point="env.wall.wall_env_wrapper:WallEnvWrapper",
+    entry_point="environments.wall.wall_env_wrapper:WallEnvWrapper",
     max_episode_steps=300,
     reward_threshold=1.0,
 )
 
 register(
     id="deformable_env",
-    entry_point="env.deformable_env.FlexEnvWrapper:FlexEnvWrapper",
+    entry_point="environments.deformable_env.FlexEnvWrapper:FlexEnvWrapper",
     max_episode_steps=300,
     reward_threshold=1.0,
 )
