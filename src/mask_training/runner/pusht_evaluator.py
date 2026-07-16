@@ -8,18 +8,35 @@ from __future__ import annotations
 
 import json
 import os
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 
 from runner.ge_inferencer import Inferencer
 
 
 class PushTEvaluator(Inferencer):
+    def _select_memory_frames(self, history_frames, seed):
+        """Match the random-history policy used by the training dataset."""
+        n_previous = int(self.args.data["train"]["n_previous"])
+        history_window = max(
+            n_previous,
+            int(self.args.data["train"]["sample_n_frames"])
+            - int(self.args.data["train"]["action_chunk"]),
+        )
+        candidates = list(history_frames[-history_window:])
+        if len(candidates) < n_previous:
+            candidates = [candidates[0]] * (n_previous - len(candidates)) + candidates
+        if len(candidates) == n_previous:
+            return candidates
+        rng = np.random.default_rng(seed)
+        earlier = np.sort(rng.choice(len(candidates) - 1, size=n_previous - 1, replace=False))
+        return [candidates[index] for index in earlier] + [candidates[-1]]
+
     def _normalization_stats(self):
         action = self.StatisticInfo["pusht_joint"]
         state = self.StatisticInfo["pusht_state_joint"]
@@ -71,13 +88,53 @@ class PushTEvaluator(Inferencer):
         actions = action_lo + (pred + 1.0) * 0.5 * (action_hi - action_lo)
         return np.clip(actions, 0.0, 512.0)
 
-    def evaluate(self, n_episodes=10, max_steps=246, actions_per_replan=8, seed=42):
+    def evaluate(
+        self,
+        n_episodes=10,
+        max_steps=246,
+        actions_per_replan=8,
+        seed=42,
+        success_coverage_threshold=0.8,
+        split="val",
+        start_episode=0,
+    ):
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         from environments.pusht.pusht_env import PushTEnv
 
-        raw_root = Path("/root/nano-world-model/data/dino_wm_data/pusht_noise/val")
+        if split not in {"train", "val"}:
+            raise ValueError(f"split must be train or val, got {split!r}")
+        converted_root = Path(
+            "/root/nano-world-model/data/converted_data/pusht_noise/mask_data"
+        ) / split
+        with (converted_root / "meta" / "info.json").open() as handle:
+            converted_info = json.load(handle)
+        episodes = []
+        with (converted_root / "meta" / "episodes.jsonl").open() as handle:
+            for line in handle:
+                if line.strip():
+                    episodes.append(json.loads(line))
+        episodes.sort(key=lambda row: int(row["episode_index"]))
+        start_episode = int(start_episode)
+        if start_episode < 0 or start_episode >= len(episodes):
+            raise IndexError(
+                f"start_episode {start_episode} outside converted {split} split "
+                f"with {len(episodes)} episodes"
+            )
+        selected = episodes[start_episode : start_episode + int(n_episodes)]
+        chunk_size = int(converted_info["chunks_size"])
+        for row in selected:
+            converted_episode = int(row["episode_index"])
+            parquet = (
+                converted_root
+                / "data"
+                / f"chunk-{converted_episode // chunk_size:03d}"
+                / f"episode_{converted_episode:06d}.parquet"
+            )
+            frame = pd.read_parquet(parquet, columns=["source_episode_index"])
+            row["source_episode_index"] = int(frame["source_episode_index"].iloc[0])
+
+        raw_root = Path("/root/nano-world-model/data/dino_wm_data/pusht_noise") / split
         initial_states = torch.load(raw_root / "states.pth", map_location="cpu", weights_only=False)
-        n_episodes = min(int(n_episodes), len(initial_states))
         pipe = self.pipeline_class(
             self.scheduler, self.vae, self.text_encoder, self.tokenizer, self.diffusion_model
         )
@@ -86,47 +143,66 @@ class PushTEvaluator(Inferencer):
         rollout_dir.mkdir(parents=True, exist_ok=True)
         records = []
 
-        for episode in range(n_episodes):
+        for eval_index, episode_row in enumerate(selected):
+            converted_episode = int(episode_row["episode_index"])
+            source_episode = int(episode_row["source_episode_index"])
+            if source_episode >= len(initial_states):
+                raise IndexError(
+                    f"converted episode {converted_episode} maps to missing raw "
+                    f"{split} episode {source_episode}"
+                )
             env = PushTEnv(
                 render_size=224,
-                reset_to_state=initial_states[episode, 0].numpy(),
+                reset_to_state=initial_states[source_episode, 0].numpy(),
                 relative=False,
+                action_scale=1,
                 with_velocity=False,
                 with_target=True,
             )
-            env.seed(seed + episode)
+            env.seed(seed + converted_episode)
             obs, state = env.reset()
-            frames = deque([obs["visual"].copy()] * self.args.data["train"]["n_previous"], maxlen=self.args.data["train"]["n_previous"])
+            history_frames = [obs["visual"].copy()]
             video_frames = [obs["visual"].copy()]
             max_coverage = 0.0
             total_reward = 0.0
             steps = 0
 
-            while steps < max_steps and max_coverage < env.success_threshold:
-                actions = self._predict_actions(pipe, frames, state, seed + episode + steps)
+            while steps < max_steps and max_coverage < success_coverage_threshold:
+                noise_seed = seed + converted_episode + steps
+                frames = self._select_memory_frames(history_frames, noise_seed)
+                actions = self._predict_actions(pipe, frames, state, noise_seed)
                 for action in actions[:actions_per_replan]:
                     obs, reward, _, info = env.step(action)
                     state = info["state"]
                     max_coverage = max(max_coverage, float(info["max_coverage"]))
                     total_reward += float(reward)
-                    frames.append(obs["visual"].copy())
+                    history_frames.append(obs["visual"].copy())
                     video_frames.append(obs["visual"].copy())
                     steps += 1
-                    if steps >= max_steps or max_coverage >= env.success_threshold:
+                    if steps >= max_steps or max_coverage >= success_coverage_threshold:
                         break
 
-            success = bool(max_coverage >= env.success_threshold)
-            video_path = rollout_dir / f"episode_{episode:03d}_{'success' if success else 'failure'}.mp4"
+            success = bool(max_coverage >= success_coverage_threshold)
+            video_path = rollout_dir / (
+                f"{split}_episode_{converted_episode:06d}_source_{source_episode:06d}_"
+                f"{'success' if success else 'failure'}.mp4"
+            )
             writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (224, 224))
             for frame in video_frames:
                 writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
             writer.release()
             env.close()
             record = {
-                "episode": episode,
+                "eval_index": eval_index,
+                "split": split,
+                "converted_episode_index": converted_episode,
+                "source_episode_index": source_episode,
                 "success": success,
                 "steps": steps,
                 "max_coverage": max_coverage,
+                "max_normalized_reward": min(max_coverage / env.success_threshold, 1.0),
+                "success_coverage_threshold": success_coverage_threshold,
+                "strict_success_at_0_95_coverage": bool(max_coverage >= env.success_threshold),
                 "total_reward": total_reward,
                 "video": str(video_path),
             }
@@ -135,9 +211,15 @@ class PushTEvaluator(Inferencer):
 
         summary = {
             "timestamp": datetime.now().isoformat(),
+            "split": split,
+            "start_episode": start_episode,
             "n_episodes": len(records),
             "successes": sum(row["success"] for row in records),
             "success_rate": sum(row["success"] for row in records) / max(len(records), 1),
+            "success_coverage_threshold": success_coverage_threshold,
+            "strict_success_rate_at_0_95_coverage": sum(
+                row["strict_success_at_0_95_coverage"] for row in records
+            ) / max(len(records), 1),
             "mean_max_coverage": float(np.mean([row["max_coverage"] for row in records])),
             "episodes": records,
         }

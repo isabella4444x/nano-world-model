@@ -10,6 +10,7 @@ train_data_class_path: data/pusht_dataset.py
 train_data_class: CustomLeRobotDataset
 val_data_class_path: data/pusht_dataset.py
 val_data_class: CustomLeRobotDataset
+
 tokenizer_class_path: transformers
 tokenizer_class: T5Tokenizer
 textenc_class_path: transformers
@@ -27,11 +28,11 @@ return_action: false
 return_video: true
 train_mode: video_only
 action_loss_scale: 1.0
-train_steps: 100000
-train_epochs: 10000
-steps_to_save: 2000
+train_steps: 10000
+train_epochs: 1000
+steps_to_save: 1000
 steps_to_log: 20
-steps_to_val: 2000
+steps_to_val: 1000
 mixed_precision: bf16
 allow_tf32: true
 nccl_timeout: 600
@@ -42,8 +43,8 @@ add_state: false
 caption_dropout_p: 0.06
 fixed_caption: push the T-shaped block into the green target area
 release_text_encoder_after_cache: true
-batch_size: 1
-dataloader_num_workers: 0
+batch_size: 8
+dataloader_num_workers: 2
 pin_memory: true
 gradient_checkpointing: true
 noise_to_first_frame: 0.1
@@ -116,9 +117,21 @@ data:
   val:
     <<: *train_data
     data_roots: [/root/nano-world-model/data/converted_data/pusht_noise/mask_data/val]
-    stat_file: /root/nano-world-model/data/converted_data/pusht_noise/mask_data/val/statistics.json
+    # Normalization is part of the learned representation and must always use
+    # training-set statistics, including validation/inference.
+    stat_file: /root/nano-world-model/data/converted_data/pusht_noise/mask_data/train/statistics.json
 
 use_color_jitter: true
+# Keep augmentation on RGB history only: future frames are categorical masks.
+color_jitter_memory_only: true
+# The converted PushT mask data includes the static green goal. Weighting is
+# applied after VAE downsampling and normalized to preserve the loss scale.
+include_goal: true
+semantic_loss_weights:
+  agent: 12.0
+  moving_block: 4.0
+  goal: 0.25
+  background: 0.10
 num_inference_step: 5
 noisy_video: true
 load_weights: true

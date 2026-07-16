@@ -85,11 +85,7 @@ class Inferencer:
             self.save_folder = os.path.join(self.args.output_dir, self.args.sub_folder)
         os.makedirs(self.save_folder, exist_ok=True)
 
-        args_dict = vars(deepcopy(self.args))
-        for k, v in args_dict.items():
-            args_dict[k] = str(v)
-        with open(os.path.join(self.save_folder, 'config.json'), "w") as file:
-            json.dump(args_dict, file, indent=4, sort_keys=False)
+        self.save_resolved_config()
         
         self.weight_dtype = weight_dtype
         self.device = device
@@ -101,6 +97,14 @@ class Inferencer:
                 self.StatisticInfo = json.load(f)
 
         self.action_norm_type = action_norm_type
+
+    def save_resolved_config(self) -> None:
+        """Persist runtime overrides such as the actual checkpoint path."""
+        args_dict = vars(deepcopy(self.args))
+        for k, v in args_dict.items():
+            args_dict[k] = str(v)
+        with open(os.path.join(self.save_folder, 'config.json'), "w") as file:
+            json.dump(args_dict, file, indent=4, sort_keys=False)
 
     def prepare_val_dataset(self) -> None:
         if not hasattr(self.args, "val_data_class"):
@@ -236,7 +240,7 @@ class Inferencer:
 
             if self.args.return_action:
                 self.val_dataloader.dataset.fix_sidx = 0
-                self.val_dataloader.dataset.fix_mem_idx = [1 for _ in range(self.args.data['train']['n_previous'])]
+                self.val_dataloader.dataset.fix_mem_idx = [0 for _ in range(self.args.data['train']['n_previous'])]
 
                 pd_actions_arr_all = None
                 gt_actions_arr_all = None

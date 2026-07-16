@@ -49,6 +49,7 @@ def main():
             runner.args.load_weights = True
             runner.args.load_diffusion_model_weights = True
             runner.args.diffusion_model['model_path'] = args.checkpoint_path
+        runner.save_resolved_config()
         runner.prepare_val_dataset()
         runner.prepare_models()
         runner.infer(

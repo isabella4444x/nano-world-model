@@ -16,6 +16,7 @@ from yaml import load, dump, Loader, Dumper
 import numpy as np
 from tqdm import tqdm
 import torch
+import torch.nn.functional as F
 from torch import distributed as dist
 from einops import rearrange
 from copy import deepcopy
@@ -62,6 +63,35 @@ LOG_LEVEL = "INFO"
 # LOG_LEVEL = "DEBUG"
 logger = get_logger("wm_runner")
 logger.setLevel(LOG_LEVEL)
+
+
+def build_semantic_latent_weights(mask_video, latent_frames, latent_height, latent_width, class_weights):
+    """Map PushT semantic-mask colors to a per-latent-token loss weight.
+
+    mask_video is the normalized future video (B, C, T, H, W). Adaptive
+    max pooling preserves the very small agent and covers its motion within a
+    temporally compressed VAE token. Overlap priority is agent > block > goal.
+    """
+    palette = mask_video.new_tensor([
+        [-1.0, -1.0, -1.0],  # background: black
+        [-1.0,  1.0, -1.0],  # goal: green
+        [ 1.0,  1.0, -1.0],  # moving T block: yellow
+        [-1.0,  1.0,  1.0],  # agent: cyan
+    ])
+    pixels = mask_video.permute(0, 2, 3, 4, 1).float()
+    class_ids = (pixels.unsqueeze(-2) - palette).square().sum(-1).argmin(-1)
+
+    pooled = []
+    output_size = (latent_frames, latent_height, latent_width)
+    for class_id in range(4):
+        class_mask = (class_ids == class_id).float().unsqueeze(1)
+        pooled.append(F.adaptive_max_pool3d(class_mask, output_size).squeeze(1))
+
+    token_weights = torch.full_like(pooled[0], float(class_weights["background"]))
+    token_weights = torch.where(pooled[1] > 0, float(class_weights["goal"]), token_weights)
+    token_weights = torch.where(pooled[2] > 0, float(class_weights["moving_block"]), token_weights)
+    token_weights = torch.where(pooled[3] > 0, float(class_weights["agent"]), token_weights)
+    return token_weights.flatten(1).unsqueeze(-1)
 
 
 class State:
@@ -244,6 +274,9 @@ class Trainer:
             shuffle=True,
             batch_size=self.args.batch_size,
             num_workers=self.args.dataloader_num_workers,
+            pin_memory=getattr(self.args, "pin_memory", False),
+            persistent_workers=self.args.dataloader_num_workers > 0,
+            prefetch_factor=getattr(self.args, "prefetch_factor", 2) if self.args.dataloader_num_workers > 0 else None,
             multiprocessing_context=None,
         )
         logger.info(f">>>>>>>>>>>>>Total Train Eps: {len(self.train_dataset)}<<<<<<<<<<<<<<<<<<\n")
@@ -544,16 +577,26 @@ class Trainer:
                     batch_size, c, n_view, _, h, w = video.shape
                     video = rearrange(video, 'b c v t h w -> (b v) c t h w')
 
-                    # here we use color jitter to the video, with different views or different batches different jitter
-                    if self.args.use_color_jitter:
-                        video = apply_color_jitter_to_video(video)
-
                     mem_size = self.args.data['train']['n_previous']
                     mem = video[:,:,:mem_size]
                     future_video = video[:,:,mem_size:]
 
+                    # Semantic colors are labels, so augment RGB memory only. Jittering
+                    # the future mask corrupts the representation-learning target.
+                    semantic_future_video = future_video
+                    if self.args.use_color_jitter:
+                        if getattr(self.args, "color_jitter_memory_only", False):
+                            mem = apply_color_jitter_to_video(mem)
+                        else:
+                            video = apply_color_jitter_to_video(video)
+                            mem = video[:,:,:mem_size]
+                            future_video = video[:,:,mem_size:]
+
                     if self.args.return_action:
                         future_video = future_video[:,:,:1].repeat(1,1,self.args.data['train']['chunk'],1,1)
+                        semantic_future_video = semantic_future_video[:,:,:1].repeat(
+                            1, 1, self.args.data['train']['chunk'], 1, 1
+                        )
 
                     # get the shape params
                     _, _, raw_frames, raw_height, raw_width = future_video.shape
@@ -688,11 +731,32 @@ class Trainer:
                         pred = pred_all['video']
                         target = noise - latents
                         loss_video = weights.float() * (pred.float() - target.float()).pow(2)
-                        loss_video = loss_video * (1 - conditioning_mask.unsqueeze(-1).repeat(1, 1, loss_video.size(-1)))
-                        # Average loss across channel dimension
-                        loss_video = loss_video.mean(list(range(1, loss_video.ndim)))
-                        # Average loss across batch dimension
-                        loss_video = loss_video.mean()
+                        prediction_mask = 1 - conditioning_mask.unsqueeze(-1)
+                        semantic_loss_weights = getattr(self.args, "semantic_loss_weights", None)
+                        if semantic_loss_weights:
+                            future_token_weights = build_semantic_latent_weights(
+                                semantic_future_video,
+                                future_video_latents.shape[2],
+                                latent_height,
+                                latent_width,
+                                semantic_loss_weights,
+                            )
+                            memory_token_weights = torch.ones(
+                                (future_token_weights.shape[0], mem_size * latent_height * latent_width, 1),
+                                device=future_token_weights.device,
+                                dtype=future_token_weights.dtype,
+                            )
+                            semantic_token_weights = torch.cat(
+                                (memory_token_weights, future_token_weights), dim=1
+                            )
+                            effective_weights = prediction_mask * semantic_token_weights
+                            # Weighted mean keeps the loss scale comparable when class
+                            # weights change; channel count is included in the denominator.
+                            numerator = (loss_video * effective_weights).sum(dim=(1, 2))
+                            denominator = effective_weights.sum(dim=(1, 2)).clamp_min(1e-6) * loss_video.shape[-1]
+                            loss_video = (numerator / denominator).mean()
+                        else:
+                            loss_video = (loss_video * prediction_mask).mean()
                     else:
                         loss_video = 0.
 

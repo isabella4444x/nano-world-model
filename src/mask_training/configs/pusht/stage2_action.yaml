@@ -43,8 +43,8 @@ rand_init_action: true
 caption_dropout_p: 0.0
 fixed_caption: push the T-shaped block into the green target area
 release_text_encoder_after_cache: true
-batch_size: 1
-dataloader_num_workers: 0
+batch_size: 8
+dataloader_num_workers: 4
 pin_memory: true
 gradient_checkpointing: true
 noise_to_first_frame: 0.01
@@ -118,9 +118,13 @@ data:
   val:
     <<: *train_data
     data_roots: [/root/nano-world-model/data/converted_data/pusht_noise/mask_data/val]
-    stat_file: /root/nano-world-model/data/converted_data/pusht_noise/mask_data/val/statistics.json
+    # The action expert predicts in the train-normalized coordinate system.
+    stat_file: /root/nano-world-model/data/converted_data/pusht_noise/mask_data/train/statistics.json
 
 use_color_jitter: true
+# Stage 2 also receives categorical future masks; never color-jitter them.
+color_jitter_memory_only: true
+include_goal: true
 num_inference_step: 10
 noisy_video: true
 load_weights: true
